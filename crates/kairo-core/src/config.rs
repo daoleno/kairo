@@ -211,6 +211,7 @@ pub fn build_full(
     };
     merge(&mut config, patch);
     apply_settings(&mut config, settings);
+    keep_mesh_vpn_real(&mut config);
     // No group of locations to send the rest through (a bare list of nodes):
     // the core's own global mode is the only "All Traffic" there is.
     if all_traffic && !settings.kinds_off && applied.as_ref().is_none_or(|a| a.main.is_none()) {
@@ -641,6 +642,65 @@ fn repoint(v: &mut Value, moves: &[(u16, u16)]) {
 /// mirrors of MetaCubeX's releases, which answer where GitHub is slow (as
 /// Clash Verge Rev does). A profile or override that names its own wins.
 pub const GEOX_MIRROR: &str = "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release";
+
+/// Domains whose lookups must get their real address under fake-ip: Tailscale's
+/// control plane, login and relays (`controlplane.tailscale.com`, `login.tailscale.com`,
+/// `derp*.tailscale.com`, `log.tailscale.io`). tailscaled marks its sockets
+/// (fwmark 0x80000 on Linux) so they bypass the TUN; a fake address for them
+/// is then sent to the LAN router and never answers, and a login or a
+/// reconnect hangs on "context deadline exceeded".
+const REAL_IP_DOMAINS: [&str; 2] = ["tailscale.com", "tailscale.io"];
+
+/// With fake-ip DNS, keeps [`REAL_IP_DOMAINS`] out of the fake range: added to
+/// the profile's own `fake-ip-filter`, once, whatever the profile or override
+/// said. Runs last, so it holds for every way a config comes about.
+fn keep_mesh_vpn_real(config: &mut Mapping) {
+    let Some(Value::Mapping(dns)) = config.get_mut("dns") else {
+        return;
+    };
+    let fake = dns
+        .get("enhanced-mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m.eq_ignore_ascii_case("fake-ip"));
+    if !fake {
+        return;
+    }
+    let mode = dns
+        .get("fake-ip-filter-mode")
+        .and_then(Value::as_str)
+        .unwrap_or("blacklist")
+        .to_ascii_lowercase();
+    // `blacklist`: names matching the list get real addresses. `rule`: the
+    // list is routing-style rules, first match wins, so ours go first.
+    // `whitelist`: only the listed names get fake ones, so there is nothing to add.
+    let (entries, front): (Vec<String>, bool) = match mode.as_str() {
+        "blacklist" => (REAL_IP_DOMAINS.iter().map(|d| format!("+.{d}")).collect(), false),
+        "rule" => (
+            REAL_IP_DOMAINS.iter().map(|d| format!("DOMAIN-SUFFIX,{d},real-ip")).collect(),
+            true,
+        ),
+        _ => return,
+    };
+    let list = match dns.get_mut("fake-ip-filter") {
+        Some(Value::Sequence(l)) => l,
+        // Not a list: the core says so when it checks the config.
+        Some(Value::Null) | None => {
+            dns.insert(Value::from("fake-ip-filter"), Value::Sequence(vec![]));
+            dns.get_mut("fake-ip-filter").and_then(Value::as_sequence_mut).expect("a list")
+        }
+        Some(_) => return,
+    };
+    let missing: Vec<Value> = entries
+        .into_iter()
+        .filter(|e| !list.iter().any(|v| v.as_str() == Some(e.as_str())))
+        .map(Value::from)
+        .collect();
+    if front {
+        list.splice(0..0, missing);
+    } else {
+        list.extend(missing);
+    }
+}
 
 /// Writes Kairo's settings over a config.
 pub fn apply_settings(config: &mut Mapping, s: &Settings) {
@@ -1128,6 +1188,71 @@ append-proxies:
         let dns = get(&m, "dns").as_mapping().unwrap();
         assert_eq!(get(dns, "enable").as_bool(), Some(true));
         assert_eq!(get(dns, "enhanced-mode").as_str(), Some("fake-ip"));
+    }
+
+    /// `dns.fake-ip-filter` of a config built from `profile` and `over`, as strings.
+    fn filter_of(profile: &str, over: &str, tun: bool) -> Option<Vec<String>> {
+        let mut s = Settings::default();
+        s.tun = tun;
+        let m = parse_mapping(&build(profile, over, &s).unwrap()).unwrap();
+        get(&m, "dns")
+            .as_mapping()?
+            .get("fake-ip-filter")?
+            .as_sequence()
+            .map(|l| l.iter().map(|v| v.as_str().unwrap().to_owned()).collect())
+    }
+
+    const TS: [&str; 2] = ["+.tailscale.com", "+.tailscale.io"];
+
+    #[test]
+    fn tailscale_keeps_real_ips_under_fake_ip() {
+        // Tailscale's own sockets bypass the TUN (fwmark), so a fake address
+        // for its control server is unreachable and a login hangs.
+        // Kairo's own TUN default (no `dns` in the profile): the list is created.
+        let f = filter_of("proxies: []\n", "", true).unwrap();
+        assert_eq!(f, TS);
+        // The profile's list stays, in order, with the entries added once.
+        let profile = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter: ['*.lan', '+.tailscale.com', 'time.*.com']\n";
+        let f = filter_of(profile, "", false).unwrap();
+        assert_eq!(f, ["*.lan", "+.tailscale.com", "time.*.com", "+.tailscale.io"]);
+        // An override that replaces the list does not drop them.
+        let over = "dns:\n  fake-ip-filter: ['*.corp']\n";
+        let f = filter_of(profile, over, false).unwrap();
+        assert_eq!(f, ["*.corp", TS[0], TS[1]]);
+        // Case does not matter for the mode.
+        let f = filter_of("dns: {enable: true, enhanced-mode: Fake-IP}\n", "", false).unwrap();
+        assert_eq!(f, TS);
+        // A second build is the same (nothing doubles).
+        let again = filter_of(profile, "", false).unwrap();
+        assert_eq!(again, filter_of(profile, "", false).unwrap());
+    }
+
+    #[test]
+    fn tailscale_filter_follows_the_filter_mode() {
+        // Rule mode: routing-rule syntax, first match wins, so they go first.
+        let rule = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: rule\n  fake-ip-filter: ['DOMAIN-SUFFIX,qq.com,real-ip', 'MATCH,fake-ip']\n";
+        let f = filter_of(rule, "", false).unwrap();
+        assert_eq!(
+            f,
+            [
+                "DOMAIN-SUFFIX,tailscale.com,real-ip",
+                "DOMAIN-SUFFIX,tailscale.io,real-ip",
+                "DOMAIN-SUFFIX,qq.com,real-ip",
+                "MATCH,fake-ip"
+            ]
+        );
+        // Whitelist: only listed names get fake addresses, so adding would harm.
+        let white = "dns:\n  enable: true\n  enhanced-mode: fake-ip\n  fake-ip-filter-mode: whitelist\n  fake-ip-filter: ['+.example.com']\n";
+        assert_eq!(filter_of(white, "", false).unwrap(), ["+.example.com"]);
+        // Not fake-ip: no addresses to avoid, nothing added.
+        let redir = "dns: {enable: true, enhanced-mode: redir-host}\n";
+        assert_eq!(filter_of(redir, "", false), None);
+        assert_eq!(filter_of("proxies: []\n", "", false), None);
+        // A list that is not a list is left for the core to reject.
+        let bad = "dns: {enable: true, enhanced-mode: fake-ip, fake-ip-filter: nope}\n";
+        let m = parse_mapping(&build(bad, "", &Settings::default()).unwrap()).unwrap();
+        let dns = get(&m, "dns").as_mapping().unwrap();
+        assert_eq!(get(dns, "fake-ip-filter").as_str(), Some("nope"));
     }
 
     #[test]
